@@ -1,19 +1,32 @@
 /*
- * DHT11 Temperature & Humidity Sensor Reader for ROBOTIS OpenCR 1.0
+ * DHT11 Temperature/Humidity & LDR Light Sensor Reader for ROBOTIS OpenCR 1.0
  *
- * Self-contained bit-bang implementation (no external DHT library required).
+ * Self-contained implementation (no external sensor libraries required).
  * Compatible with OpenCR 1.0 Arduino core (STM32F746ZGT6 @ 216 MHz).
  *
  * Wiring (OpenCR 1.0 -> DHT11):
  *   3.3V (or 5V) -> VCC
  *   GND          -> GND
  *   Digital Pin  -> DATA (with 4.7k - 10k ohm pull-up resistor to VCC recommended)
+ *
+ * Wiring (OpenCR 1.0 -> 3-Pin LDR Module):
+ *   3.3V         -> VCC   (IMPORTANT: use 3.3V, OpenCR analog pins are 3.3V max)
+ *   GND          -> GND
+ *   A0           -> AO / SIG
  */
 
 #include <stdint.h>
 
-constexpr uint8_t DHT11_PIN = 4;               // OpenCR Arduino header digital pin
-constexpr unsigned long READ_INTERVAL_MS = 2000; // DHT11 minimum interval: 1-2 s
+constexpr uint8_t DHT11_PIN = 4;                  // OpenCR Arduino header digital pin
+constexpr uint8_t LDR_PIN = A0;                   // OpenCR analog pin A0 (pin 16)
+constexpr unsigned long READ_INTERVAL_MS = 2000;  // DHT11 minimum interval: 1-2 s
+
+// OpenCR STM32F746 ADC configuration (3.3V reference, 12-bit native resolution)
+constexpr uint8_t ADC_RESOLUTION_BITS = 12;
+constexpr uint16_t ADC_MAX_VALUE = (1U << ADC_RESOLUTION_BITS) - 1; // 4095
+constexpr float ADC_VREF_V = 3.3f;
+constexpr uint8_t LDR_SAMPLE_COUNT = 16;
+constexpr bool LDR_ACTIVE_LOW = true; // Set true if your LDR module's voltage drops in bright light
 
 enum class DhtStatus : uint8_t {
   OK = 0,
@@ -31,6 +44,13 @@ struct Dht11Reading {
   float temperatureC;
   float humidityPct;
   DhtStatus status;
+};
+
+struct LdrReading {
+  uint16_t raw;
+  float voltage;
+  float lightPct;
+  bool valid;
 };
 
 static bool waitForLevel(uint8_t pin, uint8_t targetLevel, uint32_t timeoutUs, uint32_t *elapsedUs = nullptr) {
@@ -123,6 +143,40 @@ Dht11Reading readDht11(uint8_t pin) {
   return result;
 }
 
+LdrReading readLdr(uint8_t pin, uint8_t samples = LDR_SAMPLE_COUNT) {
+  LdrReading result{0, 0.0f, 0.0f, false};
+  constexpr uint32_t INVALID_ADC = static_cast<uint32_t>(-1);
+
+  if (samples == 0) {
+    samples = 1;
+  }
+
+  // Dummy read to let the STM32 ADC sample-and-hold capacitor settle
+  if (analogRead(pin) == INVALID_ADC) {
+    return result;
+  }
+
+  uint32_t sum = 0;
+  for (uint8_t i = 0; i < samples; i++) {
+    uint32_t sample = analogRead(pin);
+    if (sample == INVALID_ADC) {
+      return result;
+    }
+    sum += sample;
+    delayMicroseconds(50);
+  }
+
+  float avgRaw = static_cast<float>(sum) / samples;
+  result.raw = static_cast<uint16_t>(avgRaw + 0.5f);
+  result.voltage = avgRaw * (ADC_VREF_V / ADC_MAX_VALUE);
+
+  float pct = (avgRaw / ADC_MAX_VALUE) * 100.0f;
+  result.lightPct = LDR_ACTIVE_LOW ? (100.0f - pct) : pct;
+  result.valid = true;
+
+  return result;
+}
+
 const char *statusToString(DhtStatus status) {
   switch (status) {
     case DhtStatus::OK:                        return "OK";
@@ -147,10 +201,11 @@ void setup() {
     delay(10);
   }
 
+  analogReadResolution(ADC_RESOLUTION_BITS); // Enable 12-bit ADC (0-4095); keep A0 in analog mode
   pinMode(DHT11_PIN, INPUT_PULLUP);
   delay(1000); // Allow DHT11 to stabilize after power-on
 
-  Serial.println("OpenCR 1.0 DHT11 Reader Initialized");
+  Serial.println("OpenCR 1.0 DHT11 & LDR Reader Initialized");
 }
 
 void loop() {
@@ -160,15 +215,28 @@ void loop() {
   }
   lastReadMs = now;
 
-  Dht11Reading reading = readDht11(DHT11_PIN);
-  if (reading.status == DhtStatus::OK) {
+  Dht11Reading dht = readDht11(DHT11_PIN);
+  if (dht.status == DhtStatus::OK) {
     Serial.print("Humidity: ");
-    Serial.print(reading.humidityPct, 1);
+    Serial.print(dht.humidityPct, 1);
     Serial.print(" %  |  Temperature: ");
-    Serial.print(reading.temperatureC, 1);
-    Serial.println(" C");
+    Serial.print(dht.temperatureC, 1);
+    Serial.print(" C");
   } else {
     Serial.print("DHT11 Error: ");
-    Serial.println(statusToString(reading.status));
+    Serial.print(statusToString(dht.status));
+  }
+
+  LdrReading ldr = readLdr(LDR_PIN);
+  if (ldr.valid) {
+    Serial.print("  |  LDR Raw: ");
+    Serial.print(ldr.raw);
+    Serial.print(" (");
+    Serial.print(ldr.voltage, 2);
+    Serial.print(" V, ");
+    Serial.print(ldr.lightPct, 1);
+    Serial.println(" %)");
+  } else {
+    Serial.println("  |  LDR Error: Invalid analog pin");
   }
 }
